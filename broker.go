@@ -350,6 +350,7 @@ func (b *Broker) loadFromDisk() error {
 				t.GroupStates["default"] = &GroupState{
 					AckedOffset: 0,
 					Pending:     make(map[int64]time.Time),
+					AckedSet:    make(map[int64]bool),
 				}
 			}
 		}()

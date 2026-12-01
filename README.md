@@ -24,31 +24,34 @@
 {"cmd": "publish", "topic": "A", "body": "hello"}
 {"cmd": "consume", "topic": "A", "group": "groupA"}
 {"cmd": "ack",     "topic": "A", "offset": 0, "group": "groupA"}
+{"cmd": "ack",     "topic": "A", "offsets": [0, 1, 2], "group": "groupA"}
 ```
 
-```group``` 字段可选，不填时默认使用 ```"default"``` 组
+`group` 字段可选，不填时默认使用 `"default"` 组；批量 ACK 用 `offsets` 数组一次确认多个 offset。
 
 **响应：**
 
 ```json
 {"status": "ok", "offset": 0}
-{"status": "ok", "messages": [{"id": 0, "topic": "A", "body": "hello"}], "nextOffset": 1}
+{"status": "ok", "message": [{"ID": 0, "Topic": "A", "Body": "hello", "Timestamp": "2026-12-01T10:00:00Z"}], "nextOffset": 1}
 {"status": "error", "error": "topic not found"}
 ```
 
 ## 目录结构
 
 ```text
-mini-mq/
+myTinyMQ/
 ├── main.go            # 启动入口
 ├── broker.go          # Broker：管理所有 Topic，对外提供 Publish/Consume/Ack
-├── topic.go           # Topic：消息列表、offset、ACK 进度
+├── Topic.go           # Topic：消息列表、offset、ACK 进度
 ├── message.go         # Message：一条消息的数据结构
 ├── protocol.go        # 网络协议：命令枚举、请求/响应结构
+├── storage.go         # 元数据（GroupMeta / MetaData）持久化结构
 ├── broker_test.go     # 单元测试 + 集成测试
+├── network_test.go    # 网络层真实 TCP 测试
 └── data/              # 持久化目录
     ├── <topic>.log    # 消息日志，一行一个 JSON
-    └── <topic>.meta   # 消费进度，{"ackedOffset": N}
+    └── <topic>.meta   # 消费进度，{"groups": {...}}
 ```
 
 ## 运行
@@ -126,41 +129,41 @@ type GroupState struct {
 
 ### 超时重投
 
-后台 goroutine 每秒扫描一次所有组的 ```Pending```，超过 ```DeliveryTimeout``` 的条目从 ```Pending``` 中删除，让它们重新变为可消费。
+后台 goroutine 每秒扫描一次所有组的 `Pending`，超过 `DeliveryTimeout` 的条目从 `Pending` 中删除，让它们重新变为可消费。
 
 这实现了至少一次（at-least-once）语义：消息可能被重复投递，但不会丢。
 
-### 为什么 ```Consume``` 不接收 offset 参数
+### 为什么 `Consume` 不接收 offset 参数
 
-在这个模型下，消费位置由 ```AckedOffset``` 和 ```Pending``` 共同决定，消费者不需要也不应该指定从哪读。这是"Broker 分发"模型，而不是 Kafka 那种"消费者自己维护 offset"的模型。
+在这个模型下，消费位置由 `AckedOffset` 和 `Pending` 共同决定，消费者不需要也不应该指定从哪读。这是"Broker 分发"模型，而不是 Kafka 那种"消费者自己维护 offset"的模型。
 
 Kafka 有分区概念，一个分区同一时间只有一个消费者，所以消费者自己维护 offset 是安全的。我们没有分区，如果消费者自己传 offset，多个消费者会抢同一段，所以选择 Broker 分发。
 
 ### 可配置参数
 
-```Broker``` 上有两个可配置字段：
+`Broker` 上有两个可配置字段：
 
-- ```DeliveryTimeout```：超时重投的阈值，默认 5 秒；
-- ```BatchSize```：每次 ```Consume``` 最多返回多少条，默认 100。
+- `DeliveryTimeout`：超时重投的阈值，默认 5 秒；
+- `BatchSize`：每次 `Consume` 最多返回多少条，默认 100。
 
-测试里通过 ```newTestBroker``` 设短超时（200ms），避免测试跑 5 秒。
+测试里通过 `newTestBroker` 设短超时（200ms），避免测试跑 5 秒。
 
 ### 配置归属
 
-```BatchSize``` 和 ```DeliveryTimeout```都是 Broker 级配置，因为它们是"消费行为"的参数，不属于某个 topic：
-- ```DeliveryTimeout```：超时重投的阈值，默认 5 秒；
-- ```BatchSize```：每次 ```Consume``` 最多返回多少条，默认 100。
+`BatchSize` 和 `DeliveryTimeout`都是 Broker 级配置，因为它们是"消费行为"的参数，不属于某个 topic：
+- `DeliveryTimeout`：超时重投的阈值，默认 5 秒；
+- `BatchSize`：每次 `Consume` 最多返回多少条，默认 100。
 
-```Topic``` 不再持有这两个字段。创建 ```Topic```时也不再复制它们，避免"同一值存两处"的隐患。
+`Topic` 不再持有这两个字段。创建 `Topic` 时也不再复制它们，避免"同一值存两处"的隐患。
 
 ### 构造函数
 
-- ```NewBroker(dataDir, deliveryTimeout, batchSize)```：初始化 Broker；
-- ```NewTopic(name, dataDir)```：初始化 Topic 的公共字段（路径、GroupStates 等）。
+- `NewBroker(dataDir, deliveryTimeout, batchSize)`：初始化 Broker；
+- `NewTopic(name, dataDir)`：初始化 Topic 的公共字段（路径、GroupStates 等）。
 
-```Publish``` 和 ```loadFromDisk```都通过 ```NewTopic``` 创建 Topic，避免字段初始化在多个地方各写一遍。
+`Publish` 和 `loadFromDisk` 都通过 `NewTopic` 创建 Topic，避免字段初始化在多个地方各写一遍。
 
-注意：```loadFromDisk``` 恢复消息后，需要手动设置 ```t.Messages = msgs``` 和 ```t.NextOffset = int64(len(msgs))```，因为构造函数不接收这两个字段
+注意：`loadFromDisk` 恢复消息后，需要手动设置 `t.Messages = msgs` 和 `t.NextOffset = int64(len(msgs))`，因为构造函数不接收这两个字段
 
 ### `.meta` 的存储结构演进
 为了支持乱序 ACK，`.meta` 文件的 JSON 结构从单一的 int64 水位线升级为了对象结构：
@@ -182,18 +185,17 @@ Kafka 有分区概念，一个分区同一时间只有一个消费者，所以�
 
 - ACK 之后不删消息，消息文件不清理，长期运行会一直增长；
 - 不支持消费者主动拒绝（NACK），只能靠超时重投；
-- 不支持 seek / 重放历史消息，消费者只能从 ```AckedOffset``` 往后读；
-- ```Pending``` 里的消息只能靠超时清理，消费者 ACK 后才能从 ```Pending``` 移除；
-- 单机版，没有分布式协调，```Broker``` 重启后 ```Pending``` 会丢失（未 ACK 的消息会重新可消费，但已投递未 ACK 的"投递状态"不保留）；
+- 不支持 seek / 重放历史消息，消费者只能从 `AckedOffset` 往后读；
+- `Pending` 里的消息只能靠超时清理，消费者 ACK 后才能从 `Pending` 移除；
+- 单机版，没有分布式协调，`Broker` 重启后 `Pending` 会丢失（未 ACK 的消息会重新可消费，但已投递未 ACK 的"投递状态"不保留）；
 - 未实现认证、限流、压缩；
 - 没有分区，一个 topic 的消费顺序由单机保证。
-- `AckedOffset` 只恢复到 `.meta` 里存的连续前缀。已经 ACK 但前面有空洞的消息，重启后会被重新投递（符合至少一次语义，但会多一次重复消费）。
 
 ## 后续可扩展方向
 
 - NACK + 死信队列：消费者主动拒绝的消息进入死信；
 - 消息文件分段 + 清理策略：按大小或时间分段，删除旧段；
-- 消息压缩：对 ```.log``` 文件做压缩；  
+- 消息压缩：对 `.log` 文件做压缩；  
 - 分区支持：一个 topic 分多个 partition，每个 partition 独立消费；
 - 分布式部署：多机 Broker + 一致性协议（Raft）。
 

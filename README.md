@@ -1,12 +1,14 @@
 # MyTinyMQ
 
-一个基于 Go 的极简消息队列，支持内存队列、TCP 网络、消息持久化、ACK 确认、超时重投和消费者组。
+一个基于 Go 的极简消息队列，支持内存队列、TCP 网络、分段消息持久化、ACK 确认、超时重投、消费者组和旧段清理。
 
 ## 功能
 
 - **发布/消费**：`Publish` 往 topic 追加消息，`Consume` 按消费者组拉取消息
 - **TCP 网络层**：一行一个 JSON 的协议，支持多客户端并发连接
-- **消息持久化**：每条消息追加写到 `.log` 文件，重启后从磁盘恢复
+- **消息持久化**：消息按段追加写到 `<topic>-<baseOffset>.log`，重启后从所有段恢复
+- **分段存储**：当前段达到 `SegmentMaxBytes`（默认 1MB）时自动滚动到新段，段文件名带起始 offset
+- **自动清理**：后台按所有消费者组的最小 `AckedOffset` 清理已全部确认的旧段，活跃段始终保留
 - **ACK 确认**：消费者处理完消息后发送 ACK，Broker 记录消费进度，重启后不重复投递
 - **超时重投**：已投递但未 ACK 的消息，超过 `DeliveryTimeout` 后重新变为可消费
 - **消费者组**：不同组之间进度独立；同一组内多个消费者按 `BatchSize` 分摊消息
@@ -42,16 +44,25 @@
 ```text
 myTinyMQ/
 ├── main.go            # 启动入口
-├── broker.go          # Broker：管理所有 Topic，对外提供 Publish/Consume/Ack
-├── Topic.go           # Topic：消息列表、offset、ACK 进度
+├── broker.go          # Broker / Publish / Consume
+├── ack.go             # Ack / BatchAck 与 .meta 写入
+├── network.go         # TCP 服务与协议处理
+├── redelivery.go      # 超时重投后台循环
+├── cleanup.go         # 旧段清理（保留策略）
+├── Topic.go           # Topic / Segment / GroupState
 ├── message.go         # Message：一条消息的数据结构
 ├── protocol.go        # 网络协议：命令枚举、请求/响应结构
-├── storage.go         # 元数据（GroupMeta / MetaData）持久化结构
-├── broker_test.go     # 单元测试 + 集成测试
-├── network_test.go    # 网络层真实 TCP 测试
+├── storage.go         # .log / .meta 的重启加载
+├── broker_test.go     # Broker 核心测试
+├── ack_test.go        # ACK 相关测试
+├── segment_test.go    # 段命名、解析与滚动测试
+├── storage_test.go    # 持久化与多段恢复测试
+├── cleanup_test.go    # 清理策略测试
+├── network_test.go    # TCP 网络层测试
+├── redelivery_test.go # 超时重投测试
 └── data/              # 持久化目录
-    ├── <topic>.log    # 消息日志，一行一个 JSON
-    └── <topic>.meta   # 消费进度，{"groups": {...}}
+    ├── <topic>-<baseOffset>.log  # 消息段文件，如 A-0000000000.log
+    └── <topic>.meta              # 消费进度，{"groups": {...}}
 ```
 
 ## 运行
@@ -72,7 +83,11 @@ go test -race -v ./...
 - **边界情况**：不存在的 topic、非法 offset、超长/空消息边界
 - **多 Topic 隔离**：不同 topic 之间的消息与进度互不干扰
 - **并发发布**：10 goroutine × 100 条消息并发写入，无数据竞争与丢失
-- **消息持久化**：重启后自动从 `.log` 恢复所有消息
+- **消息持久化与多段恢复**：重启后按 `BaseOffset` 加载所有 `.log` 段，恢复消息顺序、`NextOffset` 和组状态
+- **分段文件命名与解析**：`<topic>-<baseOffset>.log` 补零排序、旧格式兼容、round-trip
+- **按大小滚段**：`SegmentMaxBytes` 触发新段；`<=0` 时关闭滚段
+- **清理策略**：按所有组最小 `AckedOffset` 删除旧段、保留活跃段、无组不删
+- **清理后重启与继续发布**：只加载剩余段，新组从 `FirstOffset` 消费，消息与 offset 索引保持对齐
 - **ACK 持久化**：重启后从 `.meta` 恢复进度，不重复投递已确认消息
 - **网络层集成**：模拟消费者真实连接、ACK 确认及客户端崩溃断开
 - **超时重投**：未 ACK 的消息超时后，自动从 `Pending` 清除并重新消费
@@ -93,13 +108,45 @@ go test -race -v ./...
 
 这和 Kafka 的 ```__consumer_offsets``` 设计思路一致。
 
-### 为什么 ACK 后不删消息
+### 为什么 ACK 后不立即删消息
 
-删除是破坏性的，消息一旦删掉就无法重放、无法排查。保留消息 + 记录 AckedOffset 是主流做法，代价是需要额外的清理机制（本项目暂未实现）。
+删除是破坏性的，消息一旦删掉就无法重放、无法排查。保留消息 + 记录 AckedOffset 是主流做法；本项目把删除延迟到「所有消费者组都确认过」之后再清理旧段（见下方「旧段清理」），而不是每次 ACK 就删。
 
 ### 一致性保证
 
 写入顺序是：先写磁盘，成功后再改内存。这样内存和磁盘始终一致，不会出现“内存有、磁盘没有”的脏状态。
+
+### 消息分段（Segment）
+
+每个 topic 的消息不是永远写在一个 `.log` 里，而是按段存放：
+
+```go
+type Segment struct {
+    BaseOffset int64
+    Path       string
+}
+```
+
+- `BaseOffset`：该段第一条消息的 offset
+- 段文件名形如 `<topic>-<baseOffset>.log`，例如 `A-0000000000.log`、`A-0000001000.log`
+- 文件名中的 offset 用 10 位补零，保证按字符串排序就是按 offset 排序
+
+`Publish` 在写入新消息前会检查当前段文件大小：如果 `>= SegmentMaxBytes`（默认 1MB，`<=0` 关闭滚段），就用当前 `NextOffset` 作为新段的 `BaseOffset` 创建下一个段，然后写入新段。因此最后一个段总是当前活跃段，它不会被清理；检查发生在写入之前，所以一个段最多会超出阈值一条消息的大小。
+
+重启时 `loadFromDisk` 把同一 topic 的段按 `BaseOffset` 排序、依次读取，合并恢复 `Messages`、`Segments` 和 `NextOffset`。
+
+### 旧段清理（Retention）
+
+后台 `startCleanupLoop` 每隔一分钟调用一次 `cleanup`。清理以「所有消费者组的最慢进度」为水位线：
+
+1. 对该 topic 的所有 `GroupState`，取 `minAcked = min(g.AckedOffset)`；没有组时不清理
+2. 从最老的段开始看：如果下一段的 `BaseOffset <= minAcked`（即当前段的 `endOffset <= minAcked`），说明所有组都已经确认完这段，可以删除该段文件
+3. 最后一个活跃段永远保留；删除后更新 `Segments`
+4. `Messages` 切片同步裁掉被删段对应的消息：`newFirst - oldFirst` 条，并让 `FirstOffset()` 指向新的最老 offset
+
+这条水位线依赖 `AckedOffset` 的语义：它只表示「连续确认通过的 prefix」，乱序 ACK 留在 `AckedSet` 里的空洞不会推高它，因此不会误删还没被某个组确认的消息。新建消费者组时，`AckedOffset` 初始化为 `FirstOffset()`，从当前最老的可消费消息开始，而不是从 0 开始。
+
+`FirstOffset()` 是当前最老可用消息的 offset。`Consume` 中扫描使用 `start = max(g.AckedOffset, t.FirstOffset())`，并用 `t.Messages[i - t.FirstOffset()]` 取消息，保证删掉旧段后偏移和切片下标仍然对齐。
 
 ### 消费者组模型
 
@@ -141,29 +188,31 @@ Kafka 有分区概念，一个分区同一时间只有一个消费者，所以�
 
 ### 可配置参数
 
-`Broker` 上有两个可配置字段：
+`Broker` 上有三个可配置字段：
 
 - `DeliveryTimeout`：超时重投的阈值，默认 5 秒；
-- `BatchSize`：每次 `Consume` 最多返回多少条，默认 100。
+- `BatchSize`：每次 `Consume` 最多返回多少条，默认 100；
+- `SegmentMaxBytes`：段文件大小阈值，默认 1MB（`1 << 20`）；`<=0` 表示关闭自动滚段。
 
 测试里通过 `newTestBroker` 设短超时（200ms），避免测试跑 5 秒。
 
 ### 配置归属
 
-`BatchSize` 和 `DeliveryTimeout`都是 Broker 级配置，因为它们是"消费行为"的参数，不属于某个 topic：
+`BatchSize`、`DeliveryTimeout` 和 `SegmentMaxBytes` 都是 Broker 级配置，因为它们是"消费/存储行为"的参数，不属于某个 topic：
 - `DeliveryTimeout`：超时重投的阈值，默认 5 秒；
-- `BatchSize`：每次 `Consume` 最多返回多少条，默认 100。
+- `BatchSize`：每次 `Consume` 最多返回多少条，默认 100；
+- `SegmentMaxBytes`：段文件大小阈值，默认 1MB。
 
-`Topic` 不再持有这两个字段。创建 `Topic` 时也不再复制它们，避免"同一值存两处"的隐患。
+`Topic` 不再持有这些字段。创建 `Topic` 时也不再复制它们，避免"同一值存两处"的隐患。
 
 ### 构造函数
 
-- `NewBroker(dataDir, deliveryTimeout, batchSize)`：初始化 Broker；
-- `NewTopic(name, dataDir)`：初始化 Topic 的公共字段（路径、GroupStates 等）。
+- `NewBroker(dataDir, deliveryTimeout, batchSize)`：初始化 Broker（`SegmentMaxBytes` 默认 1MB）；
+- `NewTopic(name, dataDir)`：初始化 Topic 的公共字段（路径、GroupStates 等），并自动创建 `BaseOffset=0` 的第一个段。
 
 `Publish` 和 `loadFromDisk` 都通过 `NewTopic` 创建 Topic，避免字段初始化在多个地方各写一遍。
 
-注意：`loadFromDisk` 恢复消息后，需要手动设置 `t.Messages = msgs` 和 `t.NextOffset = int64(len(msgs))`，因为构造函数不接收这两个字段
+`loadFromDisk` 中调用 `loadTopic`，会按段文件名恢复 `Segments`、`Messages`、`NextOffset` 和 `GroupStates`，不再需要手动设置消息列表。
 
 ### `.meta` 的存储结构演进
 为了支持乱序 ACK，`.meta` 文件的 JSON 结构从单一的 int64 水位线升级为了对象结构：
@@ -183,7 +232,7 @@ Kafka 有分区概念，一个分区同一时间只有一个消费者，所以�
 
 ## 已知限制
 
-- ACK 之后不删消息，消息文件不清理，长期运行会一直增长；
+- 旧段只能在所有消费者组都确认后由后台清理；如果某个组长期停留在低 `AckedOffset`，旧段会一直保留；清理周期固定为 1 分钟，暂不支持按时间/TTL 的策略；
 - 不支持消费者主动拒绝（NACK），只能靠超时重投；
 - 不支持 seek / 重放历史消息，消费者只能从 `AckedOffset` 往后读；
 - `Pending` 里的消息只能靠超时清理，消费者 ACK 后才能从 `Pending` 移除；
@@ -194,7 +243,7 @@ Kafka 有分区概念，一个分区同一时间只有一个消费者，所以�
 ## 后续可扩展方向
 
 - NACK + 死信队列：消费者主动拒绝的消息进入死信；
-- 消息文件分段 + 清理策略：按大小或时间分段，删除旧段；
+- 按时间 / TTL 的清理策略：例如只保留最近 N 天；
 - 消息压缩：对 `.log` 文件做压缩；  
 - 分区支持：一个 topic 分多个 partition，每个 partition 独立消费；
 - 分布式部署：多机 Broker + 一致性协议（Raft）。

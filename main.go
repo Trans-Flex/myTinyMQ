@@ -12,6 +12,7 @@ func main() {
 	}
 	log.Println("broker started on :9092")
 	b.startRedeliveryLoop()
+	b.startCleanupLoop()
 	if err := b.Start(":9092"); err != nil {
 		log.Fatal(err)
 	}

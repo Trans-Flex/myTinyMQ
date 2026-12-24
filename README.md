@@ -97,6 +97,34 @@ go test -race -v ./...
 - **批量 ACK**：一次请求合并多个 offset，减少网络往返与磁盘 IO 写入
 - **乱序确认持久化**：模拟 ACK 带有空洞的场景，重启后验证 `AckedSet` 恢复，且不会再投递已确认的消息。
 
+## 压测
+
+```bash
+go test -run '^$' -bench . -benchmem -count=3
+```
+
+说明：
+
+- `BenchmarkPublish`：进程内一次 `Publish`（JSON 编码、追加写文件、段大小检查、内存追加），测试 128B/1KB body；不包含 TCP，不包含 fsync（当前实现还没有 fsync）
+- `BenchmarkConsume`：`Consume` + `Ack` 各一次（`BatchSize=1`）；setup 阶段预写 `b.N` 条消息不计入耗时；包含 ACK 时 `.meta` 的覆盖写，不包含消费者业务处理
+- `BenchmarkLoadFromDisk`：重启加载 10000 条消息（约 2 个段）的扫描耗时
+- 不要在 `-race` 下跑压测；记录 go 版本、CPU、OS，多跑几次取中位数；不同机器/OS 的结果不能直接比较。
+
+### 本地 Baseline（仅作参考）
+
+- 环境：`go1.25.1 windows/amd64`，i7-13650HX，默认 `GOMAXPROCS=20`
+- 命令：`go test -run '^$' -bench . -benchmem -count=3`（跑了 3 轮，共 9 个样本，取中位数）
+- 范围：进程内 Broker API，不含 TCP，未开启 fsync；数字随机器/OS 变化，不要跨环境直接比较
+
+| Benchmark | 中位数 | 换算 | 内存/op |
+|---|---:|---:|---:|
+| `BenchmarkPublish/body=128B` | 166.4 µs/op | ~6.0k ops/s | ~1.5 KB / 7 allocs |
+| `BenchmarkPublish/body=1024B` | 171.6 µs/op | ~5.8k ops/s | ~1.5 KB / 7 allocs |
+| `BenchmarkConsume`（Consume + Ack） | 164.3 µs/op | ~6.1k ops/s | ~1.5 KB / 10 allocs |
+| `BenchmarkLoadFromDisk`（10000 条） | 16.77 ms/op | ~596k msg/s | 12.1 MB / 90k allocs |
+
+观察：`Publish` 从 128B 到 1KB body 延迟几乎不变，说明当前瓶颈主要是每条消息的固定文件打开/关闭开销，而不是消息体大小；`Consume` 的数字包含 Ack 时的 `.meta` 覆盖写。
+
 ## 设计说明
 
 ### 为什么消息和消费进度分开存

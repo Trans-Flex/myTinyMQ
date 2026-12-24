@@ -14,7 +14,7 @@
 - **消费者组**：不同组之间进度独立；同一组内多个消费者按 `BatchSize` 分摊消息
 - **并发安全**：Broker 和 Topic 各自加锁，`go test -race` 全部通过
 - **批量 ACK**：支持一次请求确认多个 Offset，减少网络往返与磁盘 IO
-- **精确一次语义**：不仅持久化连续水位线 `AckedOffset`，还将乱序确认集合 `AckedSet` 序列化落盘。重启后完美恢复所有确认状态，彻底杜绝已确认消息的重复投递。
+- **ACK 状态持久化（at-least-once）**：持久化连续水位线 `AckedOffset` 和乱序确认集合 `AckedSet`，重启后恢复确认状态，已确认消息不重复投递；投递语义仍是 at-least-once，超时未 ACK 会重投，不是端到端 exactly-once。
 
 ## 协议
 
@@ -114,7 +114,11 @@ go test -race -v ./...
 
 ### 一致性保证
 
-写入顺序是：先写磁盘，成功后再改内存。这样内存和磁盘始终一致，不会出现“内存有、磁盘没有”的脏状态。
+写入顺序是：先写文件，成功后再改内存，保证进程内不会出现「内存有、磁盘没有」的脏状态。
+
+但这里的「写磁盘」实际上是调用 `os.File` 写入，**没有 `fsync`**：数据通常停留在操作系统 page cache，进程崩溃一般能留下，但机器断电可能丢失最后写入的消息。`.meta` 由 `os.WriteFile` 覆盖写，也没有「临时文件 + rename」的原子替换；`loadFromDisk` 会全量扫描 `.log`，按行 JSON 解析，没有长度前缀/CRC 校验，损坏的行只能跳过。
+
+因此当前保证的边界是「正常进程重启可恢复」；要做到断电级持久化，需要 fsync / group commit、原子替换 `.meta`，以及日志校验等（见「已知限制」）。
 
 ### 消息分段（Segment）
 
@@ -159,6 +163,8 @@ type GroupState struct {
     AckedSet    map[int64]bool
 }
 ```
+
+`GroupState` 只存在于内存；真正落盘的是 `<topic>.meta` 里每个组的 `offset`（即 `AckedOffset`）和 `acked_set`。`Segment.BaseOffset` 是段文件第一条消息的 offset（存储布局信息），不是消费进度；清理旧段时删除文件并推进 `FirstOffset()`，不会改写已有段的 `BaseOffset`。
 
 #### AckedOffset 与 AckedSet
 
@@ -233,6 +239,10 @@ Kafka 有分区概念，一个分区同一时间只有一个消费者，所以�
 ## 已知限制
 
 - 旧段只能在所有消费者组都确认后由后台清理；如果某个组长期停留在低 `AckedOffset`，旧段会一直保留；清理周期固定为 1 分钟，暂不支持按时间/TTL 的策略；
+- 没有 fsync / group commit：写入停留在 page cache，机器断电可能丢失最后的消息；`.meta` 用 `os.WriteFile` 覆盖写，不是「临时文件 + rename」的原子替换；
+- 日志文件没有长度前缀/CRC，`loadFromDisk` 只能跳过损坏的 JSON 行；恢复是全量扫描，没有索引；
+- `Messages` 在内存中保留一份消息副本，和磁盘构成双份占用；
+- 暂无压测数据（生产/消费 TPS、P50/P99、恢复耗时）；
 - 不支持消费者主动拒绝（NACK），只能靠超时重投；
 - 不支持 seek / 重放历史消息，消费者只能从 `AckedOffset` 往后读；
 - `Pending` 里的消息只能靠超时清理，消费者 ACK 后才能从 `Pending` 移除；
@@ -244,6 +254,9 @@ Kafka 有分区概念，一个分区同一时间只有一个消费者，所以�
 
 - NACK + 死信队列：消费者主动拒绝的消息进入死信；
 - 按时间 / TTL 的清理策略：例如只保留最近 N 天；
+- fsync / group commit：批量刷盘，兼顾延迟与吞吐；
+- 日志格式升级：长度前缀 + CRC 校验、稀疏索引，提升恢复速度和完整性；
+- 压测基准：生产/消费 TPS、P50/P99、持久化开销；
 - 消息压缩：对 `.log` 文件做压缩；  
 - 分区支持：一个 topic 分多个 partition，每个 partition 独立消费；
 - 分布式部署：多机 Broker + 一致性协议（Raft）。
